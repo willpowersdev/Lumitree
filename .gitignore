@@ -1,0 +1,8 @@
+.build/
+.swiftpm/
+*.xcodeproj/xcuserdata/
+.DS_Store
+Electricitree.app/
+Electricitree.xcodeproj/
+build/
+Lumitree.app/
