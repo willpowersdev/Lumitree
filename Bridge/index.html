@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lumitree</title>
+<style>
+  :root { color-scheme: dark; --bg: #0c1210; --panel: #16201c; --line: #26352f; --text: #e6efe9; --dim: #8ea398; --accent: #35d0a5; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.4 -apple-system, system-ui, sans-serif; }
+  main { max-width: 30rem; margin: 0 auto; padding: 1.25rem 1rem 3rem; }
+  h1 { font-size: 1.4rem; margin: 0 0 1rem; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 1rem; margin-bottom: 1rem; }
+  h2 { font-size: .8rem; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); margin: 0 0 .75rem; }
+  .row { display: flex; gap: .6rem; align-items: center; }
+  button, select { font: inherit; color: var(--text); background: #1f2c27; border: 1px solid var(--line); border-radius: 9px; padding: .65rem .9rem; min-height: 44px; }
+  button { cursor: pointer; flex: 1; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #05231a; font-weight: 600; }
+  select { width: 100%; }
+  input[type=color] { width: 64px; height: 44px; border: 1px solid var(--line); border-radius: 9px; background: none; padding: 2px; }
+  input[type=range] { flex: 1; accent-color: var(--accent); }
+  label { color: var(--dim); font-size: .9rem; min-width: 4.2rem; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li { display: flex; justify-content: space-between; gap: .5rem; padding: .35rem 0; border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+  li:first-child { border-top: 0; }
+  .dot { display: inline-block; width: .6rem; height: .6rem; border-radius: 50%; margin-right: .5rem; background: #555; }
+  .dot.on { background: var(--accent); }
+  .dim { color: var(--dim); }
+  #note { color: var(--dim); font-size: .9rem; min-height: 1.3rem; }
+  .stack > * + * { margin-top: .7rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Lumitree</h1>
+  <section>
+    <h2>Power</h2>
+    <div class="row">
+      <button class="primary" onclick="look({type:'on'})">On</button>
+      <button onclick="look({type:'off'})">Off</button>
+    </div>
+  </section>
+  <section class="stack">
+    <h2>Solid colour</h2>
+    <div class="row">
+      <input type="color" id="color" value="#00ffff" aria-label="Colour">
+      <button onclick="look({type:'solid', color: val('color')})">Set colour</button>
+    </div>
+  </section>
+  <section class="stack">
+    <h2>Scene</h2>
+    <select id="scene" aria-label="Scene"></select>
+    <div class="row"><label for="speed">Speed</label><input type="range" id="speed" min="1" max="100" value="80"></div>
+    <div class="row">
+      <button onclick="scene(false)">Play scene</button>
+      <button onclick="scene(true)">Play in my colour</button>
+    </div>
+  </section>
+  <section>
+    <h2>Strands</h2>
+    <ul id="strands"><li class="dim">Looking for strands…</li></ul>
+  </section>
+  <div id="note"></div>
+</main>
+<script>
+const val = id => document.getElementById(id).value;
+const note = text => document.getElementById('note').textContent = text;
+
+async function look(body) {
+  try {
+    const reply = await fetch('/api/look', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    const data = await reply.json();
+    if (!reply.ok) return note(data.error || 'Request failed');
+    note(data.sent.length ? `Sent to ${data.sent.length} strand${data.sent.length === 1 ? '' : 's'}` : 'No strands connected');
+    show(data.state);
+    setTimeout(refresh, 900);
+  } catch (error) { note('Bridge unreachable'); }
+}
+
+function scene(recolour) {
+  const body = {type: 'scene', scene: Number(val('scene')), speed: Number(val('speed'))};
+  if (recolour) body.colors = [val('color')];
+  look(body);
+}
+
+function show(state) {
+  const list = document.getElementById('strands');
+  if (!state.strands.length) { list.innerHTML = '<li class="dim">Looking for strands…</li>'; return; }
+  list.replaceChildren(...state.strands.map(s => {
+    const item = document.createElement('li');
+    const name = document.createElement('span');
+    const dot = document.createElement('span');
+    dot.className = 'dot' + (s.connected ? ' on' : '');
+    name.append(dot, s.name);
+    const status = document.createElement('span');
+    status.className = 'dim';
+    status.textContent = !s.connected ? 'not connected' : !s.state ? 'connected' : s.state.on ? s.state.mode : 'off';
+    item.append(name, status);
+    return item;
+  }));
+}
+
+async function refresh() {
+  try { show(await (await fetch('/api/state')).json()); } catch (error) { note('Bridge unreachable'); }
+}
+
+fetch('/api/scenes').then(r => r.json()).then(scenes => {
+  const select = document.getElementById('scene');
+  for (const s of scenes) select.add(new Option(s.name, s.index));
+  select.onchange = () => { document.getElementById('speed').value = scenes[select.value].speed; };
+  select.value = 37; select.onchange();
+});
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

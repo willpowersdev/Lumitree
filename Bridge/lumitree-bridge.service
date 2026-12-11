@@ -1,0 +1,16 @@
+[Unit]
+Description=Lumitree bridge (Bluetooth light strands over HTTP)
+After=bluetooth.service network-online.target
+Wants=bluetooth.service network-online.target
+
+[Service]
+User=pi
+WorkingDirectory=/opt/lumitree
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ExecStartPre=+/usr/sbin/rfkill unblock bluetooth
+ExecStart=/usr/bin/python3 /opt/lumitree/lumitree_bridge.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
