@@ -11,6 +11,8 @@ import Foundation
 //   lightctl play <routine name> [seconds]         a routine saved by the app; runs until done or interrupted
 //
 // [strand] is a name suffix such as B6A; without it the command goes to every strand.
+// Commands go through the bridge at lumitree.local; put --bluetooth first to talk to the strands directly,
+// which only works while the bridge is not holding them.
 
 func usage() -> Never {
     print("usage: lightctl list | on|off [strand] | solid <hue> [sat] [value] [strand] | palette <hues> [strand] | scene <effect> <hues> [speed] [strand] | play <routine> [seconds]")
@@ -22,6 +24,11 @@ func colors(_ list: String) -> [HSV] {
 }
 
 var args = Array(CommandLine.arguments.dropFirst())
+var connection = Connection.bridge(host: Connection.defaultHost)
+if args.first == "--bluetooth" {
+    connection = .bluetooth
+    args.removeFirst()
+}
 guard let command = args.first else { usage() }
 args.removeFirst()
 
@@ -32,7 +39,7 @@ if command == "play" {
         print("no routine named \(name)")
         exit(1)
     }
-    let player = RoutinePlayer(hub: StrandHub())
+    let player = RoutinePlayer(hub: StrandHub(connection: connection))
     try await Task.sleep(for: .seconds(4))
     guard !player.hub.connected.isEmpty else {
         print("no strands connected")
@@ -71,11 +78,12 @@ case "scene" where args.count >= 2 && Int(args[0]) != nil:
 default: usage()
 }
 
-let hub = StrandHub()
+let hub = StrandHub(connection: connection)
 // Strands advertise about once a second; give all of them time to appear and connect.
 try await Task.sleep(for: .seconds(4))
 guard !hub.strands.isEmpty else {
-    print("no strands found (Bluetooth state \(hub.bluetoothState.rawValue))")
+    print(connection == .bluetooth ? "no strands found (Bluetooth state \(hub.bluetoothState.rawValue))"
+          : "no strands found: is the bridge at \(Connection.defaultHost) running?")
     exit(1)
 }
 

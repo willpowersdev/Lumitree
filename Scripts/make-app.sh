@@ -30,6 +30,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSBluetoothAlwaysUsageDescription</key><string>Lumitree controls the light strands over Bluetooth.</string>
+    <key>NSLocalNetworkUsageDescription</key><string>Lumitree reaches the light strands through the bridge on your network.</string>
+    <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 </dict>
 </plist>
 PLIST

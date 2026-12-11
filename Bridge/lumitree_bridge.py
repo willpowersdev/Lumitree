@@ -15,6 +15,7 @@ HTTP API (JSON, default port 8080):
                                   {"type": "palette", "colors": ["#ff0000", "#00ff00"], "brightness": 100}
                                   {"type": "scene", "scene": "Midnight City", "colors": [...], "speed": 80}
                                 Add "strands": ["IOTBT0F7", ...] to address some strands only.
+    GET  /api/socket            WebSocket used by the Mac and iOS apps (raw commands in, state out)
     GET  /                      a small control page
 
 It also emulates a Philips Hue bridge on port 80 (see hue.py), so an Amazon Echo on the same network
@@ -29,6 +30,7 @@ import json
 import logging
 import os
 import pathlib
+import signal
 
 from aiohttp import web
 from bleak import BleakClient, BleakScanner
@@ -170,7 +172,8 @@ def parse_state(notification):
     kind = {(0x24, 0x14): "solid", (0x24, 0x01): "palette"}.get((mode, sub))
     if kind is None:
         kind = "scene" if mode == 0x25 else "music" if mode == 0x62 else "other"
-    state = {"on": b[6] == 0x23, "mode": kind, "speed": b[9], "color": color_json(from_tuple(b[11:14]))}
+    state = {"on": b[6] == 0x23, "mode": kind, "speed": b[9], "color": color_json(from_tuple(b[11:14])),
+             "raw": b[6:].hex()}
     if kind == "scene":
         state["effect"] = sub
     return state
@@ -214,6 +217,11 @@ class Strand:
         self.pending = payloads
         self.wake.set()
 
+    def enqueue(self, payload):
+        """Queues one raw payload behind those still waiting; if the link falls behind, the oldest are dropped."""
+        self.pending = ((self.pending or []) + [payload])[-4:]
+        self.wake.set()
+
     def json(self):
         return {"name": self.name, "address": self.address, "connected": self.connected, "state": self.state,
                 "writes": self.writes, "error": self.error}
@@ -255,20 +263,23 @@ class Strand:
             self.connected, self.error = True, None
             log.info("%s: connected, write size %d", self.name, max_write)
             await self.write(client, STATE_QUERY, max_write)
+            unread = False  # commands were written since the state was last read back
             while not lost.is_set():
                 waiters = [asyncio.ensure_future(self.wake.wait()), asyncio.ensure_future(lost.wait())]
-                await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+                await asyncio.wait(waiters, timeout=0.4 if unread else None, return_when=asyncio.FIRST_COMPLETED)
                 for waiter in waiters:
                     waiter.cancel()
+                if lost.is_set():
+                    break
                 self.wake.clear()
                 payloads, self.pending = self.pending, None
-                if lost.is_set() or not payloads:
-                    self.pending = self.pending or payloads
-                    continue
-                for payload in payloads:
-                    await self.write(client, payload, max_write)
-                await asyncio.sleep(0.3)
-                await self.write(client, STATE_QUERY, max_write)
+                if payloads:
+                    for payload in payloads:
+                        await self.write(client, payload, max_write)
+                    unread = True
+                elif unread:  # the stream has paused, so ask the controller what it is now showing
+                    await self.write(client, STATE_QUERY, max_write)
+                    unread = False
         finally:
             self.connected = False
             try:
@@ -290,8 +301,26 @@ class Hub:
         self.look = None
         self.tasks = []
 
+    async def release_stale(self):
+        """Drops links left open by an earlier run. BlueZ keeps a connection up after its client exits,
+        and a connected strand stops advertising, so it would never be found again."""
+        try:
+            listing = await asyncio.create_subprocess_exec(
+                "bluetoothctl", "devices", "Connected", stdout=asyncio.subprocess.PIPE)
+            out, _ = await asyncio.wait_for(listing.communicate(), 10)
+            for line in out.decode().splitlines():
+                parts = line.split()
+                if len(parts) >= 3 and parts[0] == "Device" and parts[2].startswith(NAME_PREFIX):
+                    log.info("releasing stale link to %s", parts[2])
+                    drop = await asyncio.create_subprocess_exec(
+                        "bluetoothctl", "disconnect", parts[1], stdout=asyncio.subprocess.DEVNULL)
+                    await asyncio.wait_for(drop.wait(), 10)
+        except (OSError, asyncio.TimeoutError) as error:
+            log.warning("could not check for stale links: %s", error)
+
     async def discover(self):
         """Looks for strands until the expected number is known; each gets its own connection task."""
+        await self.release_stale()
         while True:
             if len(self.strands) < EXPECTED_STRANDS:
                 try:
@@ -343,6 +372,45 @@ async def post_look(request):
     return web.json_response({"sent": sent, "state": request.app["hub"].json()})
 
 
+async def socket(request):
+    """A WebSocket for the apps: they send raw command payloads and receive strand state as it changes.
+
+    From the app:  {"strand": "IOTBT0F7", "payload": "<hex command payload>"}
+    To the app:    {"strands": [{"name": ..., "connected": true, "raw": "<hex state from the power byte>"}]}
+    """
+    hub = request.app["hub"]
+    ws = web.WebSocketResponse(heartbeat=20)
+    await ws.prepare(request)
+
+    async def push():
+        last = None
+        while not ws.closed:
+            snapshot = json.dumps({"strands": [
+                {"name": s.name, "connected": s.connected, "raw": (s.state or {}).get("raw")}
+                for s in sorted(hub.strands.values(), key=lambda s: s.name)]})
+            if snapshot != last:
+                await ws.send_str(snapshot)
+                last = snapshot
+            await asyncio.sleep(0.25)
+
+    pusher = asyncio.create_task(push())
+    try:
+        async for message in ws:
+            if message.type != web.WSMsgType.TEXT:
+                continue
+            try:
+                data = json.loads(message.data)
+                strand, payload = hub.strands.get(data["strand"]), bytes.fromhex(data["payload"])
+            except (ValueError, KeyError, TypeError):
+                continue
+            if strand and 0 < len(payload) <= 512:
+                strand.enqueue(list(payload))
+                hub.look = None  # the app is driving the strands directly now
+    finally:
+        pusher.cancel()
+    return ws
+
+
 async def get_index(_request):
     return web.FileResponse(HERE / "index.html")
 
@@ -353,7 +421,7 @@ async def serve():
     app["hub"] = hub
     # These fixed paths are registered before the Hue emulation's /api/{username} patterns so they win.
     app.add_routes([web.get("/", get_index), web.get("/api/state", get_state), web.get("/api/scenes", get_scenes),
-                    web.post("/api/look", post_look)])
+                    web.post("/api/look", post_look), web.get("/api/socket", socket)])
     hue.setup(app, hub, HUE_PORT)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
@@ -363,7 +431,16 @@ async def serve():
         asyncio.create_task(hue.run_discovery(HUE_PORT))
     except OSError as error:
         log.warning("Alexa discovery is off: cannot listen on port %d (%s)", HUE_PORT, error)
-    await hub.discover()
+    stop = asyncio.Event()
+    for name in (signal.SIGTERM, signal.SIGINT):
+        asyncio.get_running_loop().add_signal_handler(name, stop.set)
+    discovery = asyncio.create_task(hub.discover())
+    await stop.wait()
+    # Cancelling a strand's task runs its disconnect, which frees the strand for the next start.
+    for task in [discovery, *hub.tasks]:
+        task.cancel()
+    await asyncio.gather(discovery, *hub.tasks, return_exceptions=True)
+    await runner.cleanup()
 
 
 def main():
